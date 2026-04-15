@@ -9,7 +9,7 @@ import dts from 'vite-plugin-dts';
 
 const entries = {
     'background': 'background/background.ts',
-    'content': 'content/content.tsx',
+    'content': 'content/content.ts',
     'content-main-world': 'content-main-world/content-main-world.ts',
     'popup': 'popup/popup.ts',
 } as const;

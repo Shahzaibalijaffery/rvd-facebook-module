@@ -69,7 +69,7 @@ async function run() {
 
         const plugins: PluginOption[] = [];
 
-        if (name !== 'background') {
+        if (name === 'popup' || name === 'options') {
             plugins.push(react());
         }
 

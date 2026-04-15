@@ -3,7 +3,7 @@
  * Direct downloads still use background via {@link downloadFile}.
  */
 
-import type { M3u8AddDownloadType, M3u8Mp3AddDownloadType } from '../types';
+import type { M3u8Mp3AddDownloadType } from '../types';
 
 import type { Download, MediaInfo, PopupModule, SingleInfo } from '@/system/types';
 import { CONTENT_MESSAGE_PAGE } from '@/core/constants';
@@ -42,6 +42,17 @@ function filenameTitleForFacebookSingle(single: SingleInfo, download: Download):
     return t;
 }
 
+function pickLowestQualityDownload(downloads: Download[]): Download | undefined {
+    if (downloads.length === 0) {
+        return undefined;
+    }
+    return downloads.reduce((prev, curr) => {
+        const prevQ = prev.qualityNumber ?? 0;
+        const currQ = curr.qualityNumber ?? 0;
+        return currQ < prevQ ? curr : prev;
+    });
+}
+
 const popupModule = {
     urlMatches(url) {
         return urlMatchesFacebook(url);
@@ -57,28 +68,11 @@ const popupModule = {
             ? filenameTitleForFacebookSingle(info, download)
             : (download.title ?? 'video');
 
-        if (download.format !== 'm3u8') {
-            await downloadFile('popup', download.url, {
-                title,
-                quality: download.quality,
-                extension: download.format,
-            });
-        }
-        else {
-            const data: M3u8AddDownloadType = {
-                url: download.url,
-                title,
-                quality: download.quality,
-                qualityLabel: download.videoQuality?.label,
-            };
-
-            const activeTab = await getActiveTab();
-            if (typeof activeTab?.id !== 'number') {
-                throw new Error('No active tab. Keep the Facebook tab focused and try again.');
-            }
-
-            await runtimeMessageInstance('popup').send(CONTENT_MESSAGE_PAGE, 'add m3u8 download', data, activeTab.id);
-        }
+        await downloadFile('popup', download.url, {
+            title,
+            quality: download.quality,
+            extension: download.format,
+        });
     },
 
     async convertToMp3(bitrate, startTime, endTime, info) {
@@ -86,18 +80,13 @@ const popupModule = {
             throw new Error('MP3 conversion is only available for a single video page.');
         }
 
-        const downloads = info.downloads.filter(d => d.format === 'm3u8' && d.type !== 'VideoOnly');
-
-        // Lowest quality number
-        const download = downloads.reduce((prev, curr) => {
-            const prevQuality = prev.qualityNumber ?? 0;
-            const currQuality = curr.qualityNumber ?? 0;
-
-            return currQuality < prevQuality ? curr : prev;
-        }) ?? downloads[0];
+        const progressive = info.downloads.filter(
+            d => d.format === 'mp4' && d.type !== 'VideoOnly',
+        );
+        const download = pickLowestQualityDownload(progressive);
 
         if (!download) {
-            throw new Error('No suitable m3u8 download found for conversion');
+            throw new Error('No suitable MP4 stream found for MP3 conversion.');
         }
 
         await options.Ready;

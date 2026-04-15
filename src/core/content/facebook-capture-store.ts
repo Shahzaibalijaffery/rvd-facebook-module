@@ -1,10 +1,5 @@
 /**
- * Facebook-specific **acquisition** only: MAIN-world script posts arbitrary JSON; we validate at runtime
- * and normalize into {@link SingleInfo} / {@link Download} from `@/system/types` — the same structures
- * the rest of the extension uses for any site (Dailymotion, YouTube module, etc.).
- *
- * Storage is extension types only; `permalinkByVideoId` is a side index (Facebook wire field) because
- * `SingleInfo` has no permalink field.
+ * Facebook acquisition: MAIN-world posts `FB_VIDEO_DATA`; we validate and map to {@link SingleInfo} / {@link Download}.
  */
 
 import type { Download, ListInfo, QualityLabel, SingleInfo, Thumbnail } from '@/system/types';
@@ -12,35 +7,10 @@ import type { Download, ListInfo, QualityLabel, SingleInfo, Thumbnail } from '@/
 import { extractFacebookVideoKey } from '@/core/common/helpers';
 
 const capturedByVideoId = new Map<string, SingleInfo>();
-/** Same keys as `capturedByVideoId` — permalink from FB payload for URL matching only. */
 const permalinkByVideoId = new Map<string, string>();
-
 let listenerAttached = false;
 
-function isLikelyFacebookCdnHostname(hostname: string): boolean {
-    const h = hostname.toLowerCase();
-    return h.includes('fbcdn.net') || h.includes('facebook.com');
-}
-
-/**
- * Facebook rotates signed query params on the same progressive file; treat path + quality as one stream.
- * HLS/DASH stay on full URL (paths/tokens differ per request).
- */
 function downloadDedupeKey(d: Download): string {
-    if (d.format === 'm3u8' || d.format === 'mpd')
-        return d.url;
-
-    try {
-        const u = new URL(d.url);
-        if (isLikelyFacebookCdnHostname(u.hostname)) {
-            const qn = d.qualityNumber ?? 0;
-            return `${d.format}|${d.type}|${qn}|${u.pathname}`;
-        }
-    }
-    catch {
-        /* use full URL */
-    }
-
     return d.url;
 }
 
@@ -67,65 +37,33 @@ function qualityLabelForHeight(qualityNumber: number): QualityLabel {
     return 'sd';
 }
 
-function qualityNumberFromWireSource(quality: string, width?: number, height?: number): number {
+/** Intercept sends SD/HD + optional dimensions; default tiers when missing. */
+function qualityNumberFromWire(quality: string, width?: number, height?: number): number {
     const h = height ?? 0;
     const w = width ?? 0;
     if (h > 0)
         return h;
     if (w > 0)
         return w;
-    const digits = String(quality).match(/(\d{3,4})/);
-    if (digits)
-        return Number.parseInt(digits[1]!, 10);
-    const lower = String(quality).toLowerCase();
-    if (lower.includes('1080'))
-        return 1080;
-    if (lower.includes('720'))
+    const t = String(quality).trim().toUpperCase();
+    if (t === 'HD')
         return 720;
-    if (lower.includes('480'))
+    if (t === 'SD')
         return 480;
-    if (lower.includes('360'))
-        return 360;
-    return 720;
+
+    return 480;
 }
 
-function progressiveQualityRank(quality: string): number {
-    const q = String(quality).trim();
-    const map: Record<string, number> = {
-        '1080p': 10,
-        HD: 9,
-        '720p': 8,
-        '480p': 7,
-        '360p': 6,
-        '270p': 5,
-        '240p': 4,
-        SD: 3,
-        '180p': 2,
-        MP4: 1,
-        HLS: 5,
-        DASH: 5,
-        Auto: 4,
-        Unknown: 0,
-    };
-    if (map[q] !== undefined)
-        return map[q]!;
-    const digits = q.match(/(\d{3,4})/);
-    if (digits)
-        return Number.parseInt(digits[1]!, 10) / 100;
-    return 0;
+function num(v: unknown): number | undefined {
+    return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
-function numberFromUnknown(value: unknown): number | undefined {
-    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
-
-/** Bits per second from fbcdn `bitrate=` query when GraphQL omits bandwidth. */
 function bitrateFromFbcdnUrl(url: string): number | undefined {
     try {
-        const match = url.match(/[?&]bitrate=(\d+)/i);
-        if (!match)
+        const m = url.match(/[?&]bitrate=(\d+)/i);
+        if (!m)
             return undefined;
-        const n = Number.parseInt(match[1]!, 10);
+        const n = Number.parseInt(m[1]!, 10);
 
         return Number.isFinite(n) ? n : undefined;
     }
@@ -134,64 +72,7 @@ function bitrateFromFbcdnUrl(url: string): number | undefined {
     }
 }
 
-function readWireMetadataNumbers(md: Record<string, unknown>): {
-    width?: number;
-    height?: number;
-    bandwidth?: number;
-    fps?: number;
-} {
-    const pick = (...keys: string[]) => {
-        for (const k of keys) {
-            const v = numberFromUnknown(md[k]);
-            if (v !== undefined)
-                return v;
-        }
-        return undefined;
-    };
-
-    return {
-        width: pick('width', 'WIDTH'),
-        height: pick('height', 'HEIGHT'),
-        bandwidth: pick('bandwidth', 'BANDWIDTH', 'bitrate', 'BITRATE'),
-        fps: pick('frame_rate', 'frameRate', 'fps', 'FPS'),
-    };
-}
-
-/** Facebook often puts a readable rep name in the `tag=` query (e.g. `dash_baseline_1_v1`). */
-function tagFromFbcdnUrl(url: string): string | undefined {
-    try {
-        const match = url.match(/[?&]tag=([^&]+)/i);
-        if (!match)
-            return undefined;
-        const decoded = decodeURIComponent(match[1]!.replace(/\+/g, ' '));
-
-        return decoded.trim() || undefined;
-    }
-    catch {
-        return undefined;
-    }
-}
-
-function downloadRowLabelFromWire(quality: string, height?: number, width?: number, url?: string): string {
-    const q = String(quality).trim();
-    if (q && q !== 'Unknown')
-        return q;
-    if (height && height > 0)
-        return `${height}p`;
-    if (width && width > 0)
-        return `${width}w`;
-    const fromTag = url ? tagFromFbcdnUrl(url) : undefined;
-    if (fromTag)
-        return fromTag;
-
-    return 'Unknown';
-}
-
-function buildDownloadDisplayTitle(
-    videoTitle: string,
-    author: string | undefined,
-    qualityLabel: string,
-): string {
+function buildDownloadDisplayTitle(videoTitle: string, author: string | undefined, qualityLabel: string): string {
     const vt = videoTitle.trim();
     const head = author?.trim()
         ? `${author.trim()} · ${vt || 'Video'}`
@@ -200,10 +81,6 @@ function buildDownloadDisplayTitle(
     return `${head} — ${qualityLabel}`;
 }
 
-/**
- * {@link ListInfo} rows must not reuse {@link Download.title} from capture time — that used page-level
- * `document.title` / og:title for every clip. Rebuild from the parent {@link SingleInfo} (merged per `videoId`).
- */
 function listDownloadRowFromParentSingle(single: SingleInfo, d: Download): Download {
     const headline = single.title?.trim() || single.id;
     const title = buildDownloadDisplayTitle(headline, single.author, d.quality);
@@ -215,121 +92,56 @@ function listDownloadRowFromParentSingle(single: SingleInfo, d: Download): Downl
             filesize = Math.round((bps * single.length) / 8);
     }
 
-    return {
-        ...d,
-        title,
-        filesize,
-    };
+    return { ...d, title, filesize };
 }
 
-interface ProgressiveWireRow {
-    url: string;
-    quality: string;
-    type: string;
-    width?: number;
-    height?: number;
-    bandwidth?: number;
-    fps?: number;
-}
-
-function progressiveWireRowDedupeKey(row: ProgressiveWireRow): string {
-    if (row.type !== 'progressive')
-        return row.url; // HLS/DASH tokens differ per request — full URL
-
-    try {
-        const u = new URL(row.url);
-        if (isLikelyFacebookCdnHostname(u.hostname))
-            return `p|${row.quality}|${u.pathname}`;
-    }
-    catch {
-        /* use full URL */
-    }
-
-    return row.url;
-}
-
-function progressiveUnknownArrayToDownloads(
+function progressiveUrlsToDownloads(
     urls: unknown,
-    ctx: {
-        videoId: string;
-        videoTitle: string;
-        author?: string;
-        durationSeconds?: number;
-    },
+    ctx: { videoId: string; videoTitle: string; author?: string; durationSeconds?: number },
 ): Download[] {
     if (!Array.isArray(urls))
         return [];
 
-    const progressive: ProgressiveWireRow[] = [];
+    type Row = { url: string; quality: string; width?: number; height?: number; bandwidth?: number; fps?: number };
+    const rows: Row[] = [];
 
     for (const item of urls) {
         if (!isRecord(item))
             continue;
         const url = typeof item.url === 'string' ? item.url : '';
-        const typeRaw = typeof item.type === 'string' ? item.type : '';
-        const type = typeRaw.toLowerCase();
-        const quality = typeof item.quality === 'string' ? item.quality : 'Unknown';
-        if (!url)
+        if (!url || url.includes('.mpd') || url.includes('.m3u8'))
+            continue;
+        const type = (typeof item.type === 'string' ? item.type : 'progressive').toLowerCase();
+        if (type !== 'progressive')
             continue;
 
-        const isMuxed = type === 'progressive' || type === 'native' || type === 'mp4';
-        const isHls = type === 'hls' || url.includes('.m3u8');
-        const isDash = type === 'dash' || url.includes('.mpd');
-        if (!isMuxed && !isHls && !isDash)
-            continue;
-
-        const wireType = isHls ? 'hls' : isDash ? 'dash' : 'progressive';
-
-        let width = numberFromUnknown(item.width);
-        let height = numberFromUnknown(item.height);
-        let bandwidth = numberFromUnknown(item.bandwidth);
-        let fps: number | undefined;
-
-        const nestedMd = item.metadata;
-        if (isRecord(nestedMd)) {
-            const m = readWireMetadataNumbers(nestedMd);
-            width = width ?? m.width;
-            height = height ?? m.height;
-            bandwidth = bandwidth ?? m.bandwidth;
-            fps = m.fps;
-        }
-
-        progressive.push({
+        const quality = typeof item.quality === 'string' ? item.quality : 'SD';
+        rows.push({
             url,
             quality,
-            type: wireType,
-            width,
-            height,
-            bandwidth,
-            fps,
+            width: num(item.width),
+            height: num(item.height),
+            bandwidth: num(item.bandwidth),
+            fps: num(item.fps),
         });
     }
 
-    const sorted = [...progressive].sort(
-        (a, b) => progressiveQualityRank(b.quality) - progressiveQualityRank(a.quality),
-    );
+    rows.sort((a, b) => qualityNumberFromWire(b.quality, b.width, b.height) - qualityNumberFromWire(a.quality, a.width, a.height));
 
-    const seenKey = new Set<string>();
-    const deduped: ProgressiveWireRow[] = [];
-    for (const u of sorted) {
-        const key = progressiveWireRowDedupeKey(u);
-        if (seenKey.has(key))
+    const seen = new Set<string>();
+    const deduped: Row[] = [];
+    for (const r of rows) {
+        if (seen.has(r.url))
             continue;
-        seenKey.add(key);
-        deduped.push(u);
+        seen.add(r.url);
+        deduped.push(r);
     }
 
     const { videoTitle, author, durationSeconds } = ctx;
 
     return deduped.map((u, index) => {
-        const qn = qualityNumberFromWireSource(u.quality, u.width, u.height);
-        const qualityLabel = downloadRowLabelFromWire(u.quality, u.height, u.width, u.url);
-        const format = u.url.includes('.m3u8')
-            ? 'm3u8'
-            : u.url.includes('.mpd')
-                ? 'mpd'
-                : 'mp4';
-
+        const qn = qualityNumberFromWire(u.quality, u.width, u.height);
+        const qualityLabel = u.quality.trim() || 'SD';
         const bitrateBps = u.bandwidth ?? bitrateFromFbcdnUrl(u.url);
         let filesize: number | undefined;
         if (bitrateBps && durationSeconds && durationSeconds > 0)
@@ -342,12 +154,12 @@ function progressiveUnknownArrayToDownloads(
 
         return {
             type: 'AudioVideo' as const,
-            id: `fb-${ctx.videoId}-${u.type}-${index}-${qn}`,
+            id: `fb-${ctx.videoId}-progressive-${index}-${qn}`,
             title: buildDownloadDisplayTitle(videoTitle, author, qualityLabel),
             quality: qualityLabel,
             qualityNumber: qn,
             url: u.url,
-            format,
+            format: 'mp4',
             filesize,
             videoQuality,
             width: u.width,
@@ -384,7 +196,6 @@ function dedupeDownloadsByUrl(downloads: Download[]): Download[] {
     return out;
 }
 
-/** Runtime parse of MAIN-world message item → {@link SingleInfo} or discard. */
 function unknownWireItemToSingleInfo(raw: Record<string, unknown>): SingleInfo | null {
     const videoId = typeof raw.videoId === 'string' ? raw.videoId : '';
     if (!videoId)
@@ -404,7 +215,7 @@ function unknownWireItemToSingleInfo(raw: Record<string, unknown>): SingleInfo |
 
     const videoTitle = title || readOgTitle() || (typeof document !== 'undefined' ? document.title : '') || 'Facebook video';
 
-    const downloads = progressiveUnknownArrayToDownloads(raw.urls, {
+    const downloads = progressiveUrlsToDownloads(raw.urls, {
         videoId,
         videoTitle,
         author: author || undefined,
@@ -456,8 +267,6 @@ function mergeCapturedWireVideos(videos: unknown[]): void {
         const permalink = typeof item.permalink === 'string' ? item.permalink : '';
         const existing = capturedByVideoId.get(incoming.id);
 
-
-
         if (existing) {
             mergeSingleInfoDownloads(existing, incoming);
             if (incoming.title?.trim())
@@ -492,13 +301,9 @@ function onWindowMessage(event: MessageEvent): void {
     if (!Array.isArray(videos) || videos.length === 0)
         return;
 
-
     mergeCapturedWireVideos(videos);
 }
 
-/**
- * Listen for `postMessage` from the injected MAIN-world script.
- */
 export function initFacebookVideoCapture(): void {
     if (listenerAttached || typeof window === 'undefined')
         return;
@@ -541,11 +346,6 @@ function pickSingleInfoForPage(pageUrl: string): SingleInfo | null {
     return sorted[0] ?? null;
 }
 
-/**
- * All captures on feed / Reels hub / Stories tray as `ListInfo`.
- * Dedupe keys include `SingleInfo.id` so two different videos never drop each other’s row when
- * `downloadDedupeKey` collides (e.g. same fbcdn pathname pattern or debug DASH host quirks).
- */
 export function listInfoFromAllCapture(): ListInfo | null {
     if (capturedByVideoId.size === 0)
         return null;
@@ -571,9 +371,6 @@ export function listInfoFromAllCapture(): ListInfo | null {
     return { type: 'list', downloads: combined };
 }
 
-/**
- * {@link SingleInfo} from captured data, ready for the same popup pipeline as any other module.
- */
 export function singleInfoFromCapture(pageUrl: string): SingleInfo | null {
     const stored = pickSingleInfoForPage(pageUrl);
     if (!stored || stored.downloads.length === 0)
@@ -609,8 +406,4 @@ export function singleInfoFromCapture(pageUrl: string): SingleInfo | null {
             : stored.thumbnails,
         subtitles: stored.subtitles,
     };
-
- 
 }
-
-

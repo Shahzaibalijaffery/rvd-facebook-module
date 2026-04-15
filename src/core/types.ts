@@ -14,13 +14,6 @@ export interface UserData extends BaseUserData {
 /**
  * Message types
  */
-export interface M3u8AddDownloadType {
-    url: string;
-    title: string;
-    quality: string;
-    qualityLabel?: string;
-}
-
 export interface M3u8Mp3AddDownloadType {
     url: string;
     title: string;
@@ -28,22 +21,4 @@ export interface M3u8Mp3AddDownloadType {
     length: number;
     startTime: number | null;
     endTime: number | null;
-}
-
-/**
- * UI Types
- */
-export type ActiveDownloadStatus = { state: 'queued' | 'canceled' }
-    | { state: 'active'; type?: 'downloading' | 'processing'; progress?: number }
-    | { state: 'complete'; downloadUrl?: string }
-    | { state: 'failed'; message: string };
-
-export interface ActiveDownload {
-    type: 'm3u8';
-    uuid: string;
-    title: string;
-    format: 'mp3' | 'mp4';
-    quality: string;
-    label?: string;
-    status: ActiveDownloadStatus;
 }
