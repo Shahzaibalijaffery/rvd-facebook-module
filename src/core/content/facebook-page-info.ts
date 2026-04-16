@@ -1,6 +1,6 @@
 import type { MediaInfo } from '@/system/types';
 
-import { isFacebookAggregatedListPageUrl } from '@/core/common/helpers';
+import { isFacebookAggregatedListPageUrl, isFacebookReelSingleViewerUrl } from '@/core/common/helpers';
 import { CONTENT_MESSAGE_PAGE } from '@/core/constants';
 import { runtimeMessageInstance } from '@/core/common/globals';
 
@@ -20,12 +20,22 @@ function mediaInfoFromCapture(pageUrl: string): MediaInfo {
         );
     }
 
-    const single = singleInfoFromCapture(pageUrl);
-    if (single && single.downloads.length > 0)
-        return single;
+    if (isFacebookReelSingleViewerUrl(pageUrl)) {
+        const single = singleInfoFromCapture(pageUrl);
+        if (single && single.downloads.length > 0)
+            return single;
+
+        throw new Error(
+            'No video URLs for this reel yet. Let it load, then try again.',
+        );
+    }
+
+    const list = listInfoFromAllCapture();
+    if (list && list.downloads.length > 0)
+        return list;
 
     throw new Error(
-        'No video URLs found yet. Let the video load on the page, then try again.',
+        'No videos captured yet. Scroll the page so clips load, then open the extension again.',
     );
 }
 

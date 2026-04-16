@@ -4,7 +4,12 @@
 
 import type { Download, ListInfo, QualityLabel, SingleInfo, Thumbnail } from '@/system/types';
 
-import { extractFacebookVideoKey } from '@/core/common/helpers';
+import { isFacebookReelSurfaceUrl } from '@/core/common/helpers';
+
+import { resolveFacebookReelVideoIdFromHref } from './facebook-reel-resolve';
+
+/** Dispatched after capture store merges new wire videos (reel UI + debounced remount). */
+export const RVD_FB_CAPTURE_UPDATED_EVENT = 'rvd-fb-capture-updated' as const;
 
 const capturedByVideoId = new Map<string, SingleInfo>();
 const permalinkByVideoId = new Map<string, string>();
@@ -256,7 +261,15 @@ function mergeSingleInfoDownloads(target: SingleInfo, incoming: SingleInfo): voi
     dedupeDownloadIds(target.downloads);
 }
 
+function dispatchCaptureUpdated(): void {
+    if (typeof window === 'undefined')
+        return;
+    window.dispatchEvent(new CustomEvent(RVD_FB_CAPTURE_UPDATED_EVENT));
+}
+
 function mergeCapturedWireVideos(videos: unknown[]): void {
+    let changed = false;
+
     for (const item of videos) {
         if (!isRecord(item))
             continue;
@@ -264,6 +277,7 @@ function mergeCapturedWireVideos(videos: unknown[]): void {
         if (!incoming)
             continue;
 
+        changed = true;
         const permalink = typeof item.permalink === 'string' ? item.permalink : '';
         const existing = capturedByVideoId.get(incoming.id);
 
@@ -290,14 +304,18 @@ function mergeCapturedWireVideos(videos: unknown[]): void {
                 permalinkByVideoId.set(incoming.id, permalink);
         }
     }
+
+    if (changed)
+        dispatchCaptureUpdated();
 }
 
 function onWindowMessage(event: MessageEvent): void {
-    if (event.source !== window)
+    if (typeof window !== 'undefined' && event.origin !== window.location.origin)
         return;
-    if (event.data?.type !== 'FB_VIDEO_DATA')
+    const d = event.data;
+    if (!d || typeof d !== 'object' || d.type !== 'FB_VIDEO_DATA')
         return;
-    const videos = event.data.videos;
+    const videos = d.videos;
     if (!Array.isArray(videos) || videos.length === 0)
         return;
 
@@ -318,32 +336,16 @@ function readOgTitle(): string | undefined {
     return document.querySelector('meta[property="og:title"]')?.getAttribute('content') ?? undefined;
 }
 
+/** Reel id → row in `capturedByVideoId` (caller {@link singleInfoFromCapture} ensures reel surface). */
 function pickSingleInfoForPage(pageUrl: string): SingleInfo | null {
     if (capturedByVideoId.size === 0)
         return null;
 
-    const key = extractFacebookVideoKey(pageUrl);
-    if (key) {
-        const byId = capturedByVideoId.get(key);
-        if (byId)
-            return byId;
+    const reelId = resolveFacebookReelVideoIdFromHref(pageUrl);
+    if (!reelId)
+        return null;
 
-        for (const [id, info] of capturedByVideoId) {
-            const pl = permalinkByVideoId.get(id) ?? '';
-            if (pl && (pl.includes(key) || key.includes(id)))
-                return info;
-        }
-
-        for (const [id, info] of capturedByVideoId) {
-            if (key.includes(id) || id.includes(key))
-                return info;
-        }
-    }
-
-    const sorted = [...capturedByVideoId.values()].sort(
-        (a, b) => b.downloads.length - a.downloads.length,
-    );
-    return sorted[0] ?? null;
+    return capturedByVideoId.get(reelId) ?? null;
 }
 
 export function listInfoFromAllCapture(): ListInfo | null {
@@ -372,6 +374,9 @@ export function listInfoFromAllCapture(): ListInfo | null {
 }
 
 export function singleInfoFromCapture(pageUrl: string): SingleInfo | null {
+    if (!isFacebookReelSurfaceUrl(pageUrl))
+        return null;
+
     const stored = pickSingleInfoForPage(pageUrl);
     if (!stored || stored.downloads.length === 0)
         return null;

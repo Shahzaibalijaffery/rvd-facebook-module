@@ -17,7 +17,8 @@ export function urlMatchesFacebook(url: string): boolean {
 }
 
 /**
- * Best-effort stable key for the current video (query `v`, /videos/{id}, reel slug, or full URL).
+ * Best-effort stable key for non-reel Facebook video URLs (`?v=`, `/videos/{id}`, fb.watch slug, else full href).
+ * Reel paths (`/reel`, `/reel/…`) are not parsed here — use `facebook-reel-resolve` in the content layer.
  */
 export function extractFacebookVideoKey(url: string): string | null {
     try {
@@ -30,10 +31,6 @@ export function extractFacebookVideoKey(url: string): string | null {
         const videoPath = u.pathname.match(/\/videos\/(\d+)/);
         if (videoPath?.[1])
             return videoPath[1];
-
-        const reel = u.pathname.match(/\/reel\/([^/?#]+)/);
-        if (reel?.[1])
-            return reel[1];
 
         if (u.hostname.replace(/^www\./, '') === 'fb.watch') {
             const slug = u.pathname.replace(/^\//, '').split('/')[0];
@@ -54,6 +51,34 @@ export function extractFacebookVideoKey(url: string): string | null {
  * - Story viewer URLs (`/stories/{bucketId}/{storyKey}/`) where GraphQL returns a whole bucket;
  *   the intercept merges many clips — list mode shows them together.
  */
+/** `/reel` or `/reel/{id}` on Facebook-class hosts (Reels viewer / hub). */
+export function isFacebookReelSurfaceUrl(href: string): boolean {
+    try {
+        if (!urlMatchesFacebook(href))
+            return false;
+        const path = new URL(href).pathname.replace(/\/+$/, '') || '/';
+
+        return /^\/reel(\/[^/]+)?$/.test(path);
+    }
+    catch {
+        return false;
+    }
+}
+
+/** `/reel/<segment>` only (not the `/reel` hub). Popup uses `SingleInfo` only here; all other pages use `ListInfo`. */
+export function isFacebookReelSingleViewerUrl(href: string): boolean {
+    if (!isFacebookReelSurfaceUrl(href))
+        return false;
+    try {
+        const path = new URL(href).pathname.replace(/\/+$/, '') || '/';
+
+        return path !== '/reel';
+    }
+    catch {
+        return false;
+    }
+}
+
 export function isFacebookAggregatedListPageUrl(url: string): boolean {
     try {
         const u = new URL(url);

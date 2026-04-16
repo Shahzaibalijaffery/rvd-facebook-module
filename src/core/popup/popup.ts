@@ -5,7 +5,7 @@
 
 import type { M3u8Mp3AddDownloadType } from '../types';
 
-import type { Download, MediaInfo, PopupModule, SingleInfo } from '@/system/types';
+import type { Download, MediaInfo, PopupModule } from '@/system/types';
 import { CONTENT_MESSAGE_PAGE } from '@/core/constants';
 import { options, runtimeMessageInstance } from '@/core/common/globals';
 import { getActiveTab, urlMatchesFacebook } from '@/core/common/helpers';
@@ -25,21 +25,6 @@ async function mediaInfoFromTab(tabId: number, url: string): Promise<MediaInfo> 
     }
 
     return response.data.info;
-}
-
-/** Base name for `formatFilename`: author + headline when we have {@link SingleInfo.title}. */
-function filenameTitleForFacebookSingle(single: SingleInfo, download: Download): string {
-    const author = single.author?.trim();
-    const head = single.title?.trim();
-    if (head) {
-        return author ? `${author} · ${head}` : head;
-    }
-    let t = download.title ?? 'video';
-    const q = download.quality;
-    if (q && t.endsWith(` — ${q}`)) {
-        t = t.slice(0, -(q.length + 3)).trim();
-    }
-    return t;
 }
 
 function pickLowestQualityDownload(downloads: Download[]): Download | undefined {
@@ -62,11 +47,9 @@ const popupModule = {
         return mediaInfoFromTab(tabId, url);
     },
 
-    async downloadItem(download, info) {
+    async downloadItem(download, _info) {
         await options.Ready;
-        const title = info?.type === 'single'
-            ? filenameTitleForFacebookSingle(info, download)
-            : (download.title ?? 'video');
+        const title = download.title ?? 'video';
 
         await downloadFile('popup', download.url, {
             title,
@@ -92,7 +75,7 @@ const popupModule = {
         await options.Ready;
 
         const { length } = info;
-        const title = filenameTitleForFacebookSingle(info, download);
+        const title = download.title ?? 'video';
 
         const data: M3u8Mp3AddDownloadType = {
             url: download.url,

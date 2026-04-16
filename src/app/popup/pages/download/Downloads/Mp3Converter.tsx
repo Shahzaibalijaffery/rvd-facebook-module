@@ -92,8 +92,7 @@ export default function YouTubeMp3Converter() {
         useShallow((state) => [state.info, state.convertToMp3]),
     );
 
-    if (!info)
-        return null;
+    if (!info) return null;
 
     if (info.type === "list") {
         return (

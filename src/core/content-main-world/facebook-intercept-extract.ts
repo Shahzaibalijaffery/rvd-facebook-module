@@ -5,14 +5,16 @@ import type { WirePlayableRow, WireVideo } from "./facebook-intercept-types";
 type Ctx = { title?: string; author?: string; storyPermalink?: string };
 const DEPTH = 52;
 
+const VDR_KEY = "videoDeliveryResponseResult";
+
 function rec(x: unknown): x is Record<string, unknown> {
     return typeof x === "object" && x !== null && !Array.isArray(x);
 }
 
-/** Grab `{…}` from `anchorIndex` (brace-balanced, string-aware). */
-function sliceObj(s: string, i: number): string | null {
-    if (i < 0 || i >= s.length) return null;
-    const a = s.lastIndexOf("{", i);
+/** Brace-balanced `{…}` ending at `anchorIndex` (string-aware); scans backward to opening `{`. */
+function sliceObjBackward(s: string, anchorIndex: number): string | null {
+    if (anchorIndex < 0 || anchorIndex >= s.length) return null;
+    const a = s.lastIndexOf("{", anchorIndex);
     if (a === -1) return null;
     let d = 0, q: string | null = null, esc = false;
     for (let p = a; p < s.length; p++) {
@@ -30,12 +32,34 @@ function sliceObj(s: string, i: number): string | null {
     return null;
 }
 
+/** Brace-balanced object starting exactly at `openBrace` (must be `{`). */
+function sliceBalancedObjectFrom(s: string, openBrace: number): string | null {
+    if (openBrace < 0 || openBrace >= s.length || s[openBrace] !== "{") return null;
+    let d = 0, q: string | null = null, esc = false;
+    for (let p = openBrace; p < s.length; p++) {
+        const c = s[p]!;
+        if (esc) { esc = false; continue; }
+        if (q) {
+            if (c === "\\") esc = true;
+            else if (c === q) q = null;
+            continue;
+        }
+        if (c === '"' || c === "'") { q = c; continue; }
+        if (c === "{") d++;
+        else if (c === "}") {
+            d--;
+            if (d === 0) return s.slice(openBrace, p + 1);
+        }
+    }
+    return null;
+}
+
 function scanMarkers(text: string, marker: string, minLen: number, each: (obj: Record<string, unknown>) => void): void {
     const seen = new Set<string>();
     for (let idx = 0; ; ) {
         const pos = text.indexOf(marker, idx);
         if (pos === -1) break;
-        const raw = sliceObj(text, pos);
+        const raw = sliceObjBackward(text, pos);
         if (raw && raw.length >= minLen && !seen.has(raw)) {
             seen.add(raw);
             try {
@@ -58,16 +82,6 @@ function extractVideoNodes(html: string): Record<string, unknown>[] {
     return out;
 }
 
-function extractProgressiveBlocks(html: string): { id: string; res: unknown }[] {
-    const out: { id: string; res: unknown }[] = [];
-    scanMarkers(html, '"progressive_urls":', 100, (o) => {
-        const id = o.id ?? o.video_id;
-        if (Array.isArray(o.progressive_urls) && o.progressive_urls.length && id != null)
-            out.push({ id: String(id), res: o });
-    });
-    return out;
-}
-
 function extractCreationStory(html: string): Record<string, unknown> | null {
     let hit: Record<string, unknown> | null = null;
     scanMarkers(html, '"creation_story":', 200, (o) => {
@@ -80,9 +94,20 @@ function extractCreationStory(html: string): Record<string, unknown> | null {
     return hit;
 }
 
-function post(seen: Map<string, WireVideo>): void {
-    const videos = [...seen.values()].filter((v) => v.urls.length);
-    if (videos.length) window.postMessage({ type: "FB_VIDEO_DATA", videos }, "*");
+/** `/videos/{id}` from page or fetched document URL (Comet progressive slices often omit `id`). */
+function fallbackVideoIdFromDocumentUrl(url: string): string | null {
+    try {
+        const m = new URL(url, "https://www.facebook.com").pathname.match(/\/videos\/(\d+)/);
+        return m?.[1] ?? null;
+    } catch {
+        return null;
+    }
+}
+
+function flushPost(seen: Map<string, WireVideo>): void {
+    const playable = [...seen.values()].filter((v) => v.urls.length > 0);
+    if (playable.length > 0)
+        window.postMessage({ type: "FB_VIDEO_DATA", videos: playable }, "*");
 }
 
 function uri(x: unknown): string {
@@ -112,13 +137,16 @@ function numMd(md: unknown, keys: string[]): number | undefined {
     return undefined;
 }
 
+function inferQualityFromDims(width?: number, height?: number): "SD" | "HD" {
+    return Math.max(width ?? 0, height ?? 0) >= 720 ? "HD" : "SD";
+}
+
 function push(list: WirePlayableRow[], url: string, quality: string, dims?: Partial<Pick<WirePlayableRow, "width" | "height" | "bandwidth" | "fps">>): void {
     const u = url.trim();
     if (!u) return;
     list.push({ url: u, quality, type: "progressive", ...dims });
 }
 
-/** Only Facebook `metadata.quality` **SD** / **HD**; native URLs only if that tier is missing. */
 function urlsFromDelivery(d: unknown, list: WirePlayableRow[]): void {
     if (!rec(d)) return;
     let hasHd = false, hasSd = false;
@@ -129,13 +157,14 @@ function urlsFromDelivery(d: unknown, list: WirePlayableRow[]): void {
             const link = uri(p.progressive_url);
             if (!link) continue;
             const md = rec(p.metadata) ? p.metadata : {};
-            const q = typeof md.quality === "string" ? md.quality.trim().toUpperCase() : "";
-            if (q !== "SD" && q !== "HD") continue;
-            const label = q as "SD" | "HD";
+            const w = numMd(md, ["width", "WIDTH"]) ?? (typeof p.width === "number" ? p.width : undefined);
+            const h = numMd(md, ["height", "HEIGHT"]) ?? (typeof p.height === "number" ? p.height : undefined);
+            const qRaw = typeof md.quality === "string" ? md.quality.trim().toUpperCase() : "";
+            const label: "SD" | "HD" = qRaw === "SD" || qRaw === "HD" ? qRaw : inferQualityFromDims(w, h);
             if (label === "HD") hasHd = true; else hasSd = true;
             push(list, link, label, {
-                width: numMd(md, ["width", "WIDTH"]) ?? (typeof p.width === "number" ? p.width : undefined),
-                height: numMd(md, ["height", "HEIGHT"]) ?? (typeof p.height === "number" ? p.height : undefined),
+                width: w,
+                height: h,
                 bandwidth: numMd(md, ["bandwidth", "BANDWIDTH", "bitrate", "BITRATE"]),
                 fps: numMd(md, ["frame_rate", "frameRate", "fps", "FPS"]),
             });
@@ -189,6 +218,70 @@ function merge(a: WireVideo, b: WireVideo | null): void {
     a.urls = [...m.values()];
 }
 
+/** One path: delivery result object → `toWire` → `seen`. */
+function mergeDeliveryResultIntoSeen(
+    seen: Map<string, WireVideo>,
+    delivery: Record<string, unknown>,
+    fallbackVideoId: string | null,
+    ctx: Ctx,
+): void {
+    const idRaw = delivery.id ?? delivery.video_id ?? fallbackVideoId;
+    if (idRaw == null || idRaw === "") return;
+    const id = String(idRaw);
+    const min: Record<string, unknown> = {
+        id,
+        videoDeliveryResponseFragment: { videoDeliveryResponseResult: delivery },
+    };
+    try {
+        const wire = toWire(min, ctx);
+        if (!wire) return;
+        const ex = seen.get(id);
+        if (ex) merge(ex, wire); else seen.set(id, wire);
+    } catch { /* */ }
+}
+
+function tryBareDeliveryRoot(seen: Map<string, WireVideo>, parsed: unknown, fallbackVideoId: string | null): void {
+    if (!rec(parsed)) return;
+    const dr = parsed.videoDeliveryResponseResult;
+    if (!rec(dr) || !Array.isArray(dr.progressive_urls) || dr.progressive_urls.length === 0) return;
+    mergeDeliveryResultIntoSeen(seen, dr, fallbackVideoId, {});
+}
+
+/** Anchor at `videoDeliveryResponseResult` then forward-balanced `{`; avoids `progressive_urls` inside `dash_manifests`. */
+function extractVideoDeliveryResultsFromHtml(html: string): Record<string, unknown>[] {
+    const out: Record<string, unknown>[] = [];
+    const seenJson = new Set<string>();
+    let from = 0;
+    for (;;) {
+        const pos = html.indexOf(VDR_KEY, from);
+        if (pos === -1) break;
+        const colon = html.indexOf(":", pos + VDR_KEY.length);
+        if (colon === -1 || colon - pos > 48) {
+            from = pos + VDR_KEY.length;
+            continue;
+        }
+        let j = colon + 1;
+        while (j < html.length && /\s/.test(html[j]!)) j++;
+        if (j >= html.length || html[j] !== "{") {
+            from = pos + VDR_KEY.length;
+            continue;
+        }
+        const raw = sliceBalancedObjectFrom(html, j);
+        if (!raw || seenJson.has(raw)) {
+            from = pos + VDR_KEY.length;
+            continue;
+        }
+        seenJson.add(raw);
+        try {
+            const o = JSON.parse(raw) as unknown;
+            if (rec(o) && Array.isArray(o.progressive_urls) && o.progressive_urls.length > 0)
+                out.push(o);
+        } catch { /* */ }
+        from = pos + VDR_KEY.length;
+    }
+    return out;
+}
+
 function walk(o: unknown, ctx: Ctx, seen: Map<string, WireVideo>, depth: number): void {
     if (depth > DEPTH || !o || typeof o !== "object") return;
     const x = o as Record<string, unknown>;
@@ -225,34 +318,39 @@ export function processGraphQlResponseBody(body: string): void {
     for (const line of body.split("\n")) {
         const t = line.trim();
         if (!t || (t[0] !== "{" && t[0] !== "[")) continue;
-        if (!t.includes("Video") && !t.includes("progressive_url") && !t.includes("videoDeliveryResponseFragment") && !t.includes("unified_stories"))
+        if (!t.includes("Video") && !t.includes("progressive_url") && !t.includes("videoDeliveryResponseFragment") && !t.includes("videoDeliveryResponseResult") && !t.includes("unified_stories"))
             continue;
-        try { walk(JSON.parse(t) as unknown, {}, seen, 0); } catch { /* */ }
+        try {
+            const parsed = JSON.parse(t) as unknown;
+            tryBareDeliveryRoot(seen, parsed, null);
+            walk(parsed, {}, seen, 0);
+        } catch { /* */ }
     }
-    post(seen);
+    flushPost(seen);
 }
 
-export function processDocumentResponseBody(_url: string, text: string): void {
+export function processDocumentResponseBody(pageUrl: string, text: string): void {
     if (!text) return;
     const seen = new Map<string, WireVideo>();
+    const fb = fallbackVideoIdFromDocumentUrl(pageUrl);
     const t = text.trim();
+
     if (t.startsWith("{") || t.startsWith("[")) {
-        try { walk(JSON.parse(t) as unknown, {}, seen, 0); } catch { /* */ }
+        try {
+            const parsed = JSON.parse(t) as unknown;
+            tryBareDeliveryRoot(seen, parsed, fb);
+            walk(parsed, {}, seen, 0);
+        } catch { /* */ }
     }
+
+    for (const d of extractVideoDeliveryResultsFromHtml(text))
+        mergeDeliveryResultIntoSeen(seen, d, fb, {});
+
     if (t.startsWith("<!") || t.startsWith("<html") || t.includes("</html>") || (t.length > 500 && t.includes("<"))) {
         const st = extractCreationStory(text);
         if (st) try { walk(st, {}, seen, 0); } catch { /* */ }
         for (const n of extractVideoNodes(text)) try { walk(n, {}, seen, 0); } catch { /* */ }
-        for (const b of extractProgressiveBlocks(text)) {
-            const min = { id: b.id, videoDeliveryResponseFragment: { videoDeliveryResponseResult: b.res } };
-            try {
-                const w = toWire(min as Record<string, unknown>, {});
-                if (w) {
-                    const ex = seen.get(b.id);
-                    if (ex) merge(ex, w); else seen.set(b.id, w);
-                }
-            } catch { /* */ }
-        }
     }
-    post(seen);
+
+    flushPost(seen);
 }

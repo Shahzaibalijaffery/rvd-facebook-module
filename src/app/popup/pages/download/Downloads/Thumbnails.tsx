@@ -78,8 +78,7 @@ export default function YouTubeThumbnailsDownload() {
         useShallow((state) => [state.info, state.downloadThumbnail]),
     );
 
-    if (!info)
-        return null;
+    if (!info) return null;
 
     if (info.type === "list") {
         return (
